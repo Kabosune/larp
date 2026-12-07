@@ -630,6 +630,111 @@ impl ImuDecoder {
     }
 }
 
+/// Maximum attempts for DualShock 4 calibration feature-report reads (matching
+/// SDL3 `SDL_HIDAPI_DriverPS4_LoadOfficialCalibrationData`, which retries up to
+/// 5 times because official DS4 controllers—especially via the Sony wireless
+/// dongle—can transiently return an all-zero payload right after connection).
+#[cfg(any(windows, test))]
+pub(super) const DS4_CALIBRATION_MAX_ATTEMPTS: usize = 5;
+
+/// Short delay between DualShock 4 calibration retry attempts (matching SDL3's
+/// `SDL_Delay(2)`).
+#[cfg(windows)]
+pub(super) const DS4_CALIBRATION_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(2);
+
+/// Returns `true` if a calibration feature report carries no non-zero
+/// calibration payload bytes after the leading report ID byte (`buffer[0]`).
+///
+/// On Windows, `HidD_GetFeature` requires writing the report ID into
+/// `buffer[0]` beforehand, so a transient all-zero hardware response leaves
+/// `buffer[0] == report_id` while `buffer[1..35]` is all zeros. Checking
+/// `buffer[1..min(len, 35)]` detects `[0x00, 0, ...]`, `[0x02, 0, ...]`, and
+/// Bluetooth `[0x05, 0, ...]` (even if trailing CRC bytes at `37..41` are
+/// non-zero).
+#[cfg(any(windows, test))]
+pub(super) fn is_calibration_payload_zero(report: &[u8]) -> bool {
+    if report.len() <= 1 {
+        return true;
+    }
+    let end = report.len().min(MIN_CALIBRATION_REPORT_LEN);
+    report[1..end].iter().all(|&b| b == 0)
+}
+
+/// Outcome of reading DualShock 4 calibration with retries.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ds4CalibrationOutcome {
+    /// `true` if the pad answered `0x02` at least once (pad is alive and, over
+    /// Bluetooth, switched into full `0x11` reports).
+    pub answered: bool,
+    /// `true` if factory hardware calibration was validated and loaded; `false`
+    /// means nominal calibration fallback is active.
+    pub calibrated: bool,
+    /// Number of attempts performed (`1..=max_attempts`).
+    pub attempts: usize,
+}
+
+/// Runs the DualShock 4 feature-report calibration sequence with up to
+/// `max_attempts` tries, calling `delay()` between attempts when retrying.
+///
+/// - Resets `imu` calibration to nominal up front so stale calibration never
+///   carries over across reconnects.
+/// - Wired USB / wireless dongle (`bluetooth == false`): reads feature report
+///   `0x02` and retries if the read fails transiently or returns an all-zero
+///   calibration payload.
+/// - Bluetooth (`bluetooth == true`): repeats feature report `0x02` (advanced
+///   mode) and `0x05` (BT calibration) together on every attempt, matching
+///   SDL3 `SDL_HIDAPI_DriverPS4_LoadOfficialCalibrationData`, retrying when
+///   either read fails or `0x05` carries an all-zero calibration payload.
+/// - Once a non-zero calibration payload arrives, parses it via
+///   [`ImuDecoder::load_calibration`] and returns (falling back to nominal if
+///   the non-zero data is genuinely corrupt/out-of-range).
+/// - Preserves connection liveness: `answered` is `true` if `0x02` succeeded at
+///   least once, so exhausting retries on all-zero payloads or missing `0x05`
+///   keeps the pad active on nominal calibration.
+#[cfg(any(windows, test))]
+pub(super) fn load_ds4_calibration_with_retries(
+    imu: &mut ImuDecoder,
+    bluetooth: bool,
+    buffer: &mut [u8],
+    max_attempts: usize,
+    mut read_feature: impl FnMut(u8, &mut [u8]) -> bool,
+    mut delay: impl FnMut(),
+) -> Ds4CalibrationOutcome {
+    imu.reset_calibration();
+    let mut answered = false;
+
+    for attempt in 0..max_attempts {
+        let attempts = attempt + 1;
+        if read_feature(0x02, buffer) {
+            answered = true;
+            let got_calib = if bluetooth {
+                read_feature(0x05, buffer)
+            } else {
+                true
+            };
+            if got_calib && !is_calibration_payload_zero(buffer) {
+                let calibrated = imu.load_calibration(buffer);
+                return Ds4CalibrationOutcome {
+                    answered: true,
+                    calibrated,
+                    attempts,
+                };
+            }
+        }
+        if attempts < max_attempts {
+            delay();
+        }
+    }
+
+    Ds4CalibrationOutcome {
+        answered,
+        calibrated: false,
+        attempts: max_attempts,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1230,301 @@ mod tests {
             [0.0, 1.0f32.to_radians(), 0.0],
             1e-6,
         );
+    }
+
+    #[test]
+    fn calibration_payload_zero_check_ignores_report_id_and_trailing_bt_crc() {
+        assert!(is_calibration_payload_zero(&[]));
+        assert!(is_calibration_payload_zero(&[0x00]));
+        assert!(is_calibration_payload_zero(&[0x02]));
+        assert!(is_calibration_payload_zero(&[0x00; 37]));
+
+        // Windows HidD_GetFeature leaves buffer[0] == report_id on all-zero hardware response.
+        let mut ds4_usb_zero = vec![0u8; 64];
+        ds4_usb_zero[0] = 0x02;
+        assert!(is_calibration_payload_zero(&ds4_usb_zero));
+
+        // Bluetooth 0x05 with all-zero calibration fields [1..35] is still zero even
+        // when the trailing CRC-32 bytes [37..41] are populated.
+        let mut ds4_bt_zero = vec![0u8; 41];
+        ds4_bt_zero[0] = 0x05;
+        sign_bt_feature(&mut ds4_bt_zero);
+        assert!(ds4_bt_zero[37..41].iter().any(|&b| b != 0));
+        assert!(is_calibration_payload_zero(&ds4_bt_zero));
+
+        // Any non-zero byte inside calibration fields [1..35] marks payload non-zero.
+        let mut non_zero = vec![0u8; 37];
+        non_zero[0] = 0x02;
+        non_zero[34] = 1;
+        assert!(!is_calibration_payload_zero(&non_zero));
+    }
+
+    #[test]
+    fn ds4_usb_retries_all_zero_payloads_until_valid_calibration_arrives() {
+        let valid = build_calibration_report(0x02, 37, false, false, sample_factory_fields());
+        let mut imu = ImuDecoder::new(Sony::DualShock4, false, false);
+        let mut buf = vec![0u8; 64];
+        let mut calls = Vec::new();
+        let mut delays = 0usize;
+
+        let outcome = load_ds4_calibration_with_retries(
+            &mut imu,
+            false,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |id, out| {
+                calls.push(id);
+                out.fill(0);
+                out[0] = id;
+                // First 3 attempts return all-zero payload with report ID preserved;
+                // attempt 4 returns valid factory calibration.
+                if calls.len() == 4 {
+                    out[..valid.len()].copy_from_slice(&valid);
+                }
+                true
+            },
+            || delays += 1,
+        );
+
+        assert_eq!(
+            outcome,
+            Ds4CalibrationOutcome {
+                answered: true,
+                calibrated: true,
+                attempts: 4,
+            }
+        );
+        assert_eq!(calls, [0x02, 0x02, 0x02, 0x02]);
+        assert_eq!(delays, 3);
+        assert!(imu.is_hardware_calibrated());
+    }
+
+    #[test]
+    fn ds4_usb_retries_transient_feature_read_failure_until_valid_calibration() {
+        let valid = build_calibration_report(0x02, 37, false, false, sample_factory_fields());
+        let mut imu = ImuDecoder::new(Sony::DualShock4, false, false);
+        let mut buf = vec![0u8; 64];
+        let mut call_idx = 0usize;
+        let mut delays = 0usize;
+
+        let outcome = load_ds4_calibration_with_retries(
+            &mut imu,
+            false,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |id, out| {
+                call_idx += 1;
+                out.fill(0);
+                out[0] = id;
+                if call_idx <= 2 {
+                    return false;
+                }
+                out[..valid.len()].copy_from_slice(&valid);
+                true
+            },
+            || delays += 1,
+        );
+
+        assert_eq!(
+            outcome,
+            Ds4CalibrationOutcome {
+                answered: true,
+                calibrated: true,
+                attempts: 3,
+            }
+        );
+        assert_eq!(delays, 2);
+        assert!(imu.is_hardware_calibrated());
+    }
+
+    #[test]
+    fn ds4_bluetooth_repeats_0x02_and_0x05_together_on_each_retry() {
+        let valid_bt = build_calibration_report(0x05, 41, true, true, sample_factory_fields());
+        let mut imu = ImuDecoder::new(Sony::DualShock4, true, false);
+        let mut buf = vec![0u8; 64];
+        let mut seq = Vec::new();
+        let mut bt_05_reads = 0usize;
+        let mut delays = 0usize;
+
+        let outcome = load_ds4_calibration_with_retries(
+            &mut imu,
+            true,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |id, out| {
+                seq.push(id);
+                out.fill(0);
+                out[0] = id;
+                if id == 0x02 {
+                    return true;
+                }
+                bt_05_reads += 1;
+                match bt_05_reads {
+                    // Attempt 1: 0x05 returns all-zero payload (even with valid CRC).
+                    1 => {
+                        sign_bt_feature(out);
+                        true
+                    }
+                    // Attempt 2: transient 0x05 read failure.
+                    2 => false,
+                    // Attempt 3: valid BT 0x05 calibration report.
+                    _ => {
+                        out[..valid_bt.len()].copy_from_slice(&valid_bt);
+                        true
+                    }
+                }
+            },
+            || delays += 1,
+        );
+
+        assert_eq!(
+            outcome,
+            Ds4CalibrationOutcome {
+                answered: true,
+                calibrated: true,
+                attempts: 3,
+            }
+        );
+        // Both 0x02 and 0x05 must be re-issued together on every retry attempt.
+        assert_eq!(seq, [0x02, 0x05, 0x02, 0x05, 0x02, 0x05]);
+        assert_eq!(delays, 2);
+        assert!(imu.is_hardware_calibrated());
+    }
+
+    #[test]
+    fn ds4_exhausted_retries_fall_back_to_nominal_while_preserving_liveness() {
+        // 1. USB: 5 all-zero 0x02 payloads -> pad answered, falls back to nominal.
+        let mut imu = ImuDecoder::new(Sony::DualShock4, false, false);
+        // Preload hardware calibration to verify retry exhaustion resets stale calibration.
+        let prev = build_calibration_report(0x02, 37, false, false, sample_factory_fields());
+        assert!(imu.load_calibration(&prev));
+        assert!(imu.is_hardware_calibrated());
+
+        let mut buf = vec![0u8; 64];
+        let mut delays = 0usize;
+        let usb_zero = load_ds4_calibration_with_retries(
+            &mut imu,
+            false,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |id, out| {
+                out.fill(0);
+                out[0] = id;
+                true
+            },
+            || delays += 1,
+        );
+        assert_eq!(
+            usb_zero,
+            Ds4CalibrationOutcome {
+                answered: true,
+                calibrated: false,
+                attempts: DS4_CALIBRATION_MAX_ATTEMPTS,
+            }
+        );
+        assert_eq!(delays, DS4_CALIBRATION_MAX_ATTEMPTS - 1);
+        assert!(!imu.is_hardware_calibrated());
+
+        // 2. Bluetooth: 0x02 succeeds on every attempt, 0x05 fails on all 5 ->
+        //    pad stays connected (answered = true) on nominal calibration.
+        let mut bt_imu = ImuDecoder::new(Sony::DualShock4, true, false);
+        let mut bt_seq = Vec::new();
+        let mut bt_delays = 0usize;
+        let bt_fail_05 = load_ds4_calibration_with_retries(
+            &mut bt_imu,
+            true,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |id, out| {
+                bt_seq.push(id);
+                out.fill(0);
+                out[0] = id;
+                id == 0x02
+            },
+            || bt_delays += 1,
+        );
+        assert_eq!(
+            bt_fail_05,
+            Ds4CalibrationOutcome {
+                answered: true,
+                calibrated: false,
+                attempts: DS4_CALIBRATION_MAX_ATTEMPTS,
+            }
+        );
+        assert_eq!(bt_seq, [0x02, 0x05, 0x02, 0x05, 0x02, 0x05, 0x02, 0x05, 0x02, 0x05]);
+        assert_eq!(bt_delays, DS4_CALIBRATION_MAX_ATTEMPTS - 1);
+        assert!(!bt_imu.is_hardware_calibrated());
+
+        // 3. Unresponsive pad: all 5 attempts fail 0x02 -> answered = false.
+        let mut dead_imu = ImuDecoder::new(Sony::DualShock4, false, false);
+        let mut dead_delays = 0usize;
+        let dead = load_ds4_calibration_with_retries(
+            &mut dead_imu,
+            false,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |_, _| false,
+            || dead_delays += 1,
+        );
+        assert_eq!(
+            dead,
+            Ds4CalibrationOutcome {
+                answered: false,
+                calibrated: false,
+                attempts: DS4_CALIBRATION_MAX_ATTEMPTS,
+            }
+        );
+        assert_eq!(dead_delays, DS4_CALIBRATION_MAX_ATTEMPTS - 1);
+        assert!(!dead_imu.is_hardware_calibrated());
+    }
+
+    #[test]
+    fn ds4_dongle_reconnect_retries_all_zero_0x02_and_loads_dongle_layout() {
+        let fields = sample_factory_fields();
+        let dongle_cal = build_calibration_report(0x02, 37, true, false, fields);
+        let mut imu = ImuDecoder::new(Sony::DualShock4, false, true);
+
+        // Simulate dongle empty reset followed by newly paired pad transiently
+        // returning all-zero 0x02 payloads before valid dongle-layout calibration.
+        imu.reset_calibration();
+        let mut buf = vec![0u8; 64];
+        let mut attempts_seen = 0usize;
+        let mut delays = 0usize;
+
+        let outcome = load_ds4_calibration_with_retries(
+            &mut imu,
+            false,
+            &mut buf,
+            DS4_CALIBRATION_MAX_ATTEMPTS,
+            |id, out| {
+                assert_eq!(id, 0x02);
+                attempts_seen += 1;
+                out.fill(0);
+                out[0] = id;
+                if attempts_seen >= 3 {
+                    out[..dongle_cal.len()].copy_from_slice(&dongle_cal);
+                }
+                true
+            },
+            || delays += 1,
+        );
+
+        assert_eq!(
+            outcome,
+            Ds4CalibrationOutcome {
+                answered: true,
+                calibrated: true,
+                attempts: 3,
+            }
+        );
+        assert_eq!(delays, 2);
+        assert!(imu.is_hardware_calibrated());
+
+        // Verify decoded sample uses the freshly loaded dongle calibration (bias = [12, -18, 7]).
+        let sample = imu
+            .decode(&build_input_report(0x01, 64, 13, [12, -18, 7], [100, 8160, 25]))
+            .unwrap();
+        assert_vec3_close(sample.gyro_rad_s, [0.0, 0.0, 0.0], 1e-6);
+        assert_vec3_close(sample.accel_m_s2, [0.0, STANDARD_GRAVITY, 0.0], 1e-4);
     }
 }

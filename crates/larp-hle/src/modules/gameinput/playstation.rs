@@ -1217,7 +1217,10 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::super::playstation_imu::{ImuDecoder, MotionSample};
+    use super::super::playstation_imu::{
+        DS4_CALIBRATION_MAX_ATTEMPTS, DS4_CALIBRATION_RETRY_DELAY, ImuDecoder, MotionSample,
+        load_ds4_calibration_with_retries,
+    };
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
@@ -1547,48 +1550,54 @@ mod host {
     ///
     /// - DualSense / DualSense Edge (USB & BT): feature report `0x05` both
     ///   enables full Bluetooth reports and carries IMU calibration.
-    /// - DualShock 4 USB / wireless dongle: feature report `0x02` carries
-    ///   calibration directly.
-    /// - DualShock 4 Bluetooth: feature report `0x02` switches the pad into
-    ///   full `0x11` reports, then feature report `0x05` supplies Bluetooth
-    ///   IMU calibration (falling back cleanly to nominal scales if `0x05` is
-    ///   unavailable so regular pad input never regresses).
+    /// - DualShock 4 USB / wireless dongle: retries feature report `0x02` up
+    ///   to 5 times with a 2 ms pause on transient failure or all-zero payload
+    ///   (matching SDL3 `SDL_HIDAPI_DriverPS4_LoadOfficialCalibrationData`).
+    /// - DualShock 4 Bluetooth: repeats `0x02` (advanced mode) and `0x05` (BT
+    ///   calibration) together across the same 5-attempt retry budget, keeping
+    ///   the pad active on nominal calibration if `0x02` answered at least
+    ///   once even when `0x05` stays unavailable or all-zero.
     fn full_reports_and_calibration(
         handle: HANDLE,
         link: Link,
         buffer: &mut [u8],
         imu: &mut ImuDecoder,
     ) -> bool {
-        imu.reset_calibration();
-        if !full_reports(handle, link.pad, buffer) {
-            return false;
-        }
-        if link.pad == Sony::DualShock4 && link.bluetooth {
-            if feature(handle, 0x05, buffer) {
-                let calibrated = imu.load_calibration(buffer);
-                tracing::debug!(
-                    pad = link.pad.name(),
-                    bluetooth = link.bluetooth,
-                    calibrated,
-                    "PlayStation IMU calibration loaded (DS4 BT 0x05)"
-                );
-            } else {
-                tracing::debug!(
-                    pad = link.pad.name(),
-                    bluetooth = link.bluetooth,
-                    "PlayStation IMU calibration unavailable (DS4 BT 0x05); using nominal scales"
-                );
+        if link.pad == Sony::DualShock4 {
+            let outcome = load_ds4_calibration_with_retries(
+                imu,
+                link.bluetooth,
+                buffer,
+                DS4_CALIBRATION_MAX_ATTEMPTS,
+                |id, buf| feature(handle, id, buf),
+                || std::thread::sleep(DS4_CALIBRATION_RETRY_DELAY),
+            );
+            if !outcome.answered {
+                return false;
             }
-        } else {
-            let calibrated = imu.load_calibration(buffer);
             tracing::debug!(
                 pad = link.pad.name(),
                 bluetooth = link.bluetooth,
                 dongle = link.dongle,
-                calibrated,
+                calibrated = outcome.calibrated,
+                attempts = outcome.attempts,
                 "PlayStation IMU calibration loaded"
             );
+            return true;
         }
+
+        imu.reset_calibration();
+        if !full_reports(handle, link.pad, buffer) {
+            return false;
+        }
+        let calibrated = imu.load_calibration(buffer);
+        tracing::debug!(
+            pad = link.pad.name(),
+            bluetooth = link.bluetooth,
+            dongle = link.dongle,
+            calibrated,
+            "PlayStation IMU calibration loaded"
+        );
         true
     }
 
@@ -1957,9 +1966,22 @@ mod host {
             } else {
                 if dongle && dongle_was_empty {
                     dongle_was_empty = false;
-                    if full_reports(handle, kind, &mut reports.feature) {
-                        imu.load_calibration(&reports.feature);
-                    }
+                    let outcome = load_ds4_calibration_with_retries(
+                        &mut imu,
+                        false,
+                        &mut reports.feature,
+                        DS4_CALIBRATION_MAX_ATTEMPTS,
+                        |id, buf| feature(handle, id, buf),
+                        || std::thread::sleep(DS4_CALIBRATION_RETRY_DELAY),
+                    );
+                    tracing::debug!(
+                        pad = kind.name(),
+                        dongle = true,
+                        answered = outcome.answered,
+                        calibrated = outcome.calibrated,
+                        attempts = outcome.attempts,
+                        "PlayStation DS4 dongle reconnect calibration loaded"
+                    );
                 }
                 parse(kind, report, bluetooth).map(|mut state| {
                     motion_update = Some(imu.decode(report));
