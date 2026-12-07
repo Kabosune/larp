@@ -28,6 +28,7 @@ pub mod mouse;
 mod haptics;
 mod taps;
 mod playstation;
+mod playstation_imu;
 mod ps5_trigger;
 mod script;
 mod sdl;
@@ -35,9 +36,24 @@ mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
+pub use playstation_imu::MotionSample;
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Latest normalized 6-axis IMU sample from the native PlayStation HID backend
+/// (SDL3 right-handed convention: `rad/s`, `m/s²`), or `None` when no pad is
+/// reporting motion. Read-only snapshot; never spawns threads or performs I/O.
+pub fn playstation_motion() -> Option<MotionSample> {
+    playstation::latest_motion()
+}
+
+/// Latest normalized 6-axis IMU sample for a specific PlayStation connection
+/// `id`, or `None` if disconnected or not reporting motion.
+pub fn playstation_pad_motion(id: u64) -> Option<MotionSample> {
+    playstation::pad_motion(id)
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
